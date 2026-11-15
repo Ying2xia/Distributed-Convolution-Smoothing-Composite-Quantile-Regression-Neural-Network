@@ -1,95 +1,67 @@
-"""
-baselines.py  –  Full-data and baseline fitting routines
-=========================================================
-  fit_cscqrnn : full-data composite CS-QRNN fitting
-  fit_csl     : communication-efficient surrogate likelihood (CSL)
-"""
-
+"""Shared fitting routines; every method uses the same optimization budget."""
 import numpy as np
-from scipy.optimize import minimize
-from model import CSCQRNN
+from optimization import SolverConfig,objective_functions,optimize,as_numpy,like
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# CS-CQRNN full data
-# ─────────────────────────────────────────────────────────────────────────────
-
-def fit_cscqrnn(model: CSCQRNN, X, y, theta0, maxiter=2000):
-    """Minimise the regularised composite CS-CQRNN loss on the full dataset."""
-    res = minimize(
-        fun=lambda t: model.loss(t, X, y),
-        jac=lambda t: model.gradient(t, X, y),
-        x0=theta0, method='L-BFGS-B',
-        options={'maxiter': maxiter, 'ftol': 1e-12, 'gtol': 1e-7})
-    return res.x
+def fit_cscqrnn(model,X,y,theta0,maxiter=None,tol=None,*,config=None,return_info=False):
+    from dataclasses import replace
+    cfg=config or SolverConfig()
+    if maxiter is not None: cfg=replace(cfg,maxiter=maxiter)
+    if tol is not None: cfg=replace(cfg,tol=tol)
+    theta,info=optimize(objective_functions(model,X,y),theta0,cfg)
+    return (theta,info) if return_info else theta
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# CSL  –  Communication-efficient Surrogate Likelihood (Jordan et al. 2019)
-# ─────────────────────────────────────────────────────────────────────────────
+def curvature_diagnostics(model,theta,X,y):
+    H=as_numpy(model.hessian(theta,X,y))
+    eigenvalues=np.linalg.eigvalsh((H+H.T)/2)
+    s=np.linalg.svd(H,compute_uv=False)
+    return {'hessian_min_eigenvalue':float(eigenvalues[0]),'hessian_max_eigenvalue':float(eigenvalues[-1]),
+            'hessian_condition_number':float(s[0]/s[-1]) if s[-1]>0 else None}
 
-def fit_csl(model: CSCQRNN,
-            workers,
-            theta0: np.ndarray,
-            maxiter: int = 2000) -> np.ndarray:
+
+def fit_csl(model,workers,theta0,maxiter=None,*,config=None,return_info=False,
+            hessian_diagnostics=False,method='surrogate',trust_radius=1.):
+    """First-worker gradient-corrected surrogate, not an unguarded Newton jump.
+
+    The default solves L1(theta)-<g1(bar)-gN(bar),theta>+lambda R(theta).
+    An optional safeguarded Newton diagnostic is available for comparison with
+    the former public implementation; it is explicitly recorded as another solver.
     """
-    Communication-efficient surrogate likelihood estimator (Jordan et al. 2019).
-
-    Unlike DCS-CQRNN, which uses a randomly selected pilot sample for the
-    higher-order terms, CSL uses the first worker's local data.  This makes
-    CSL sensitive to non-random data partitioning because the local Hessian
-    may differ substantially from the global Hessian.
-
-    Algorithm  (one-step Newton with Tikhonov damping)
-    --------------------------------------------------
-    1. Fit theta_1 on the first worker's local data.
-    2. Compute  H_1 = Hessian_L1(theta_1)    (local Hessian on worker 1).
-    3. Compute  g_N = grad_LN(theta_1)        (aggregated global gradient).
-    4. Update   theta_CSL = theta_1 - (H_1 + mu*I)^{-1} g_N
-
-    Damping mu = 0.01 * tr(H_1)/d ensures numerical stability without
-    over-regularising.  Under random storage the local Hessian
-    approximates the global curvature and the correction is small;
-    under non-random storage the biased Hessian degrades performance.
-
-    Parameters
-    ----------
-    model   : CSCQRNN model instance
-    workers : list of Worker objects (from distributed.py)
-    theta0  : initial parameter vector for the local fit
-    maxiter : maximum iterations for L-BFGS-B (local fit step)
-
-    Returns
-    -------
-    theta_csl : estimated parameter vector
-    """
-    w1 = workers[0]
-
-    # Step 1: fit on first worker's local data
-    res_local = minimize(
-        fun=lambda t: model.loss(t, w1.X, w1.y),
-        jac=lambda t: model.gradient(t, w1.X, w1.y),
-        x0=theta0.copy(), method='L-BFGS-B',
-        options={'maxiter': maxiter, 'ftol': 1e-12, 'gtol': 1e-7})
-    theta1 = res_local.x
-
-    # Step 2: local Hessian at theta_1
-    H1 = model.hessian(theta1, w1.X, w1.y)
-
-    # Step 3: aggregated global gradient at theta_1
-    N_total = sum(w.N_k for w in workers)
-    grad_global = sum(w.N_k * w.gradient(theta1) for w in workers) / N_total
-
-    # Step 4: Tikhonov-regularised Newton step
-    d = len(theta1)
-    mu = 0.01 * np.trace(H1) / d
-    mu = max(mu, 1e-8)                       # safeguard
-    H1_damped = H1 + mu * np.eye(d)
-
-    try:
-        delta = np.linalg.solve(H1_damped, grad_global)
-    except np.linalg.LinAlgError:
-        delta = np.linalg.lstsq(H1_damped, grad_global, rcond=None)[0]
-
-    theta_csl = theta1 - delta
-    return theta_csl
+    from dataclasses import replace
+    from distributed import agg_grad
+    cfg=config or SolverConfig()
+    if maxiter is not None: cfg=replace(cfg,maxiter=maxiter)
+    w=workers[0]
+    bar,pilot_info=fit_cscqrnn(model,w.X,w.y,theta0,config=cfg,return_info=True)
+    gN=agg_grad(workers,bar)
+    g1=model.gradient(bar,w.X,w.y,include_penalty=False)
+    fg=objective_functions(model,w.X,w.y,g1-gN)
+    info={'reference_worker':0,'reference_size':w.N_k,'local_initialization':pilot_info,'method':method}
+    if hessian_diagnostics or method=='newton':
+        info.update(curvature_diagnostics(model,bar,w.X,w.y))
+    if method=='surrogate':
+        theta,solve_info=optimize(fg,bar,cfg)
+        info['solve']=solve_info
+    elif method=='newton':
+        x=as_numpy(bar).copy(); H=as_numpy(model.hessian(bar,w.X,w.y)); H=(H+H.T)/2
+        lo=float(np.linalg.eigvalsh(H)[0]); scale=max(1.,float(np.linalg.norm(H,ord=2)))
+        shift=max(0.,1e-6*scale-lo)
+        f,g=fg(x); delta=np.linalg.solve(H+shift*np.eye(len(x)),g)
+        norm=float(np.linalg.norm(delta))
+        if norm>trust_radius: delta*=trust_radius/norm
+        if np.dot(g,np.clip(x-delta,-cfg.theta_bound,cfg.theta_bound)-x)>=0:
+            delta=g*min(1.,trust_radius/max(float(np.linalg.norm(g)),1e-15))
+        rate=1.; accepted=False
+        for _ in range(40):
+            trial=np.clip(x-rate*delta,-cfg.theta_bound,cfg.theta_bound)
+            slope=float(np.dot(g,trial-x))
+            if slope<=0 and fg(trial)[0]<=f+1e-4*slope:
+                x=trial; accepted=True; break
+            rate*=.5
+        theta=like(x,bar)
+        info.update({'hessian_shift':shift,'step_length':rate,'accepted':accepted,'step_norm':float(np.linalg.norm(x-as_numpy(bar)))})
+        info['solve']={'converged':False,'solver_message':'One safeguarded Newton step; not a converged surrogate solve'}
+    else:
+        raise ValueError('method must be surrogate or newton')
+    return (theta,info) if return_info else theta

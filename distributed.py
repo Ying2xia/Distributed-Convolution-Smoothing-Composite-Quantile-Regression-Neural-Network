@@ -1,168 +1,123 @@
-"""
-distributed.py  –  Distributed composite CS-QRNN (DCSCQRNN)
-=============================================================
-Implements Algorithm 2 adapted for the composite quantile loss.
+"""Worker-side Poisson sampling and exact gradient-corrected optimization.
 
-The surrogate loss and gradient-corrected warm-restart are identical
-in structure to the single-quantile case; only the model (CSCQRNN)
-changes.
+This module emulates the submitted communication protocol in one process.
+It records payload sizes; measured timings do not include real network latency.
 """
-
+import time
 import numpy as np
-from scipy.optimize import minimize
-from typing import List
-from model import CSCQRNN
+from baselines import fit_cscqrnn
+from optimization import SolverConfig,objective_functions,optimize,as_numpy,like,synchronize
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Worker
-# ─────────────────────────────────────────────────────────────────────────────
+def take(X,indices):
+    if hasattr(X,'detach'):
+        import torch
+        indices=torch.as_tensor(indices,device=X.device)
+    return X[indices]
+
+
+def concatenate(parts):
+    if hasattr(parts[0],'detach'):
+        import torch
+        return torch.cat(parts,dim=0)
+    return np.concatenate(parts,axis=0)
+
 
 class Worker:
-    """One distributed machine: holds a local data shard."""
-    def __init__(self, model: CSCQRNN, X, y):
-        self.model = model
-        self.X     = X
-        self.y     = y
-        self.N_k   = len(y)
+    def __init__(self,model,X,y):
+        if len(y)<1 or len(X)!=len(y):
+            raise ValueError('Workers must have nonempty, matching X and y')
+        self.model,self.X,self.y,self.N_k=model,X,y,len(y)
 
-    def gradient(self, theta: np.ndarray) -> np.ndarray:
-        return self.model.gradient(theta, self.X, self.y)
+    def gradient(self,theta):
+        # Workers communicate unregularized gradients; the penalty is added once.
+        return self.model.gradient(theta,self.X,self.y,include_penalty=False)
 
-
-def agg_grad(workers: List[Worker], theta: np.ndarray) -> np.ndarray:
-    """∇L_N(θ) = (1/N) Σ_k N_k · ∇L_k(θ)."""
-    N = sum(w.N_k for w in workers)
-    return sum(w.N_k * w.gradient(theta) for w in workers) / N
+    def sample_pilot(self,ratio,rng):
+        mask=rng.random(self.N_k)<ratio
+        return take(self.X,mask),take(self.y,mask)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Gradient-corrected warm-restart  (Algorithm 2)
-# ─────────────────────────────────────────────────────────────────────────────
-
-def surrogate_step(model: CSCQRNN,
-                   Xp: np.ndarray, yp: np.ndarray,
-                   theta: np.ndarray,
-                   gN: np.ndarray,
-                   step_scale: float = 0.05) -> np.ndarray:
-    """
-    One surrogate-update round.
-
-    1. Compute normalised gradient step toward the full-data basin.
-    2. Re-optimise pilot loss from the warm-start point.
-    """
-    gN_norm = np.linalg.norm(gN)
-    if gN_norm < 1e-12:
-        return theta
-
-    alpha      = step_scale / gN_norm
-    theta_warm = theta - alpha * gN
-
-    res = minimize(
-        fun=lambda t: model.loss(t, Xp, yp),
-        jac=lambda t: model.gradient(t, Xp, yp),
-        x0=theta_warm,
-        method='L-BFGS-B',
-        options={'maxiter': 200, 'ftol': 1e-12, 'gtol': 1e-7}
-    )
-    return res.x
+def agg_grad(workers,theta):
+    if not workers:
+        raise ValueError('At least one worker is required')
+    total=sum(w.N_k for w in workers)
+    return sum((w.N_k/total)*w.gradient(theta) for w in workers)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Master node  –  Algorithm 2
-# ─────────────────────────────────────────────────────────────────────────────
+def surrogate_step(model,Xp,yp,theta,gN,*,config=None,return_info=False):
+    gP=model.gradient(theta,Xp,yp,include_penalty=False)
+    correction=gP-gN
+    updated,info=optimize(objective_functions(model,Xp,yp,correction),theta,config)
+    info['linear_correction_norm']=float(np.linalg.norm(as_numpy(correction)))
+    info['global_unpenalized_gradient_norm']=float(np.linalg.norm(as_numpy(gN)))
+    return (updated,info) if return_info else updated
+
 
 class Master:
-    """
-    Distributed CSCQRNN master node.
+    def __init__(self,model,pilot_ratio=.05,T=1,seed=0,config=None):
+        if not 0<pilot_ratio<=1 or T<1:
+            raise ValueError('Invalid pilot ratio or communication rounds')
+        self.model,self.pilot_ratio,self.T,self.seed=model,pilot_ratio,int(T),int(seed)
+        self.config=config or SolverConfig()
+        self.theta_=None
+        self.diagnostics_={}
 
-    Parameters
-    ----------
-    model       : shared CSCQRNN definition
-    pilot_ratio : n/N  (0.01, 0.05, 0.10 in the paper)
-    T           : surrogate rounds (T=1 achieves √N rate)
-    seed        : controls pilot sampling
-    """
+    def _sample_pilot(self,workers):
+        children=np.random.SeedSequence([self.seed,100003]).spawn(len(workers))
+        parts=[w.sample_pilot(self.pilot_ratio,np.random.default_rng(s)) for w,s in zip(workers,children)]
+        if sum(len(y) for _,y in parts)==0:
+            raise ValueError('Empty Poisson pilot; recorded as a failed replication, without fixed-size replacement')
+        return concatenate([x for x,_ in parts]),concatenate([y for _,y in parts])
 
-    def __init__(self, model: CSCQRNN,
-                 pilot_ratio: float = 0.05,
-                 T: int = 1,
-                 seed: int = 0):
-        self.model       = model
-        self.pilot_ratio = pilot_ratio
-        self.T           = T
-        self.seed        = seed
-        self.theta_      = None
-
-    def _sample_pilot(self, X, y):
-        N   = len(y)
-        rng = np.random.default_rng(self.seed + 100_003)
-        mask = rng.uniform(size=N) < self.pilot_ratio
-        if mask.sum() < 10:
-            idx  = rng.choice(N, max(10, int(self.pilot_ratio * N)),
-                               replace=False)
-            mask = np.zeros(N, bool);  mask[idx] = True
-        return X[mask], y[mask]
-
-    def _fit_pilot(self, Xp, yp, theta0):
-        res = minimize(
-            fun=lambda t: self.model.loss(t, Xp, yp),
-            jac=lambda t: self.model.gradient(t, Xp, yp),
-            x0=theta0, method='L-BFGS-B',
-            options={'maxiter': 1000, 'ftol': 1e-12, 'gtol': 1e-7}
-        )
-        return res.x
-
-    def fit(self, workers: List[Worker],
-            X_all: np.ndarray, y_all: np.ndarray,
-            theta0: np.ndarray) -> 'Master':
-        """
-        Parameters
-        ----------
-        workers     : one Worker per distributed machine
-        X_all, y_all: full dataset (used only for pilot sampling)
-        theta0      : shared initial parameter vector
-        """
-        Xp, yp    = self._sample_pilot(X_all, y_all)
-        theta_cur = self._fit_pilot(Xp, yp, theta0.copy())
-
+    def fit(self,workers,X_all=None,y_all=None,theta0=None):
+        # X_all/y_all are accepted for old call compatibility, never used to sample.
+        if not workers or any(w.model is not self.model for w in workers):
+            raise ValueError('All workers must use the master model')
+        if theta0 is None: theta0=self.model.init_theta(self.seed)
+        synchronize(theta0); total_start=time.perf_counter()
+        Xp,yp=self._sample_pilot(workers)
+        synchronize(theta0); sample_time=time.perf_counter()-total_start
+        start=time.perf_counter()
+        theta,pilot_info=fit_cscqrnn(self.model,Xp,yp,theta0,config=self.config,return_info=True)
+        synchronize(theta); pilot_time=time.perf_counter()-start
+        gradient_time=0.; solve_time=0.; rounds=[]
         for _ in range(self.T):
-            gN        = agg_grad(workers, theta_cur)
-            theta_cur = surrogate_step(self.model, Xp, yp, theta_cur, gN)
-
-        self.theta_ = theta_cur
-        self.Xp_    = Xp
-        self.yp_    = yp
+            start=time.perf_counter(); gN=agg_grad(workers,theta)
+            synchronize(theta); gradient_time+=time.perf_counter()-start
+            start=time.perf_counter()
+            theta,info=surrogate_step(self.model,Xp,yp,theta,gN,config=self.config,return_info=True)
+            synchronize(theta); solve_time+=time.perf_counter()-start
+            rounds.append(info)
+        self.theta_=theta
+        itemsize=as_numpy(theta).dtype.itemsize
+        pilot_bytes=len(yp)*(self.model.p+1)*itemsize
+        gradient_bytes=self.T*len(workers)*self.model.d*itemsize
+        self.diagnostics_={'communication_mode':'single_process_emulation','network_seconds':None,
+             'pilot_size':len(yp),'pilot_expected_size':self.pilot_ratio*sum(w.N_k for w in workers),
+             'worker_count':len(workers),'gradient_rounds':self.T,'pilot_transfer_rounds':1,
+             'pilot_bytes':pilot_bytes,'gradient_bytes':gradient_bytes,'broadcast_bytes':gradient_bytes,
+             'total_payload_bytes':pilot_bytes+2*gradient_bytes,
+             'pilot_sampling_seconds':sample_time,'pilot_fit_seconds':pilot_time,
+             'gradient_aggregation_seconds':gradient_time,'surrogate_solve_seconds':solve_time,
+             'total_seconds':time.perf_counter()-total_start,
+             'pilot_optimization':pilot_info,'round_optimization':rounds}
         return self
 
-    def predict(self, X: np.ndarray) -> np.ndarray:
-        """Returns (n, K) predicted quantiles."""
-        assert self.theta_ is not None, "Call fit() first."
-        return self.model.net.forward(X, self.theta_)
+    def predict(self,X):
+        if self.theta_ is None: raise RuntimeError('Call fit first')
+        return self.model.quantile_predictions(X,self.theta_)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Helper: partition data across K_w workers
-# ─────────────────────────────────────────────────────────────────────────────
-
-def make_workers(model: CSCQRNN, X, y, K_w: int,
-                 strategy: str = 'sorted',
-                 seed: int = 0) -> List[Worker]:
-    """
-    Partition (X, y) across K_w workers.
-
-    Parameters
-    ----------
-    K_w      : number of workers (distinct from K = number of quantile levels)
-    strategy : 'random' IID, 'sorted' by X[:,0], 'sum_sorted' by Σ_j X_j,
-               'block' sequential
-    """
-    N   = len(y)
-    rng = np.random.default_rng(seed)
-    if   strategy == 'random':     perm = rng.permutation(N)
-    elif strategy == 'sorted':     perm = np.argsort(X[:, 0])
-    elif strategy == 'sum_sorted': perm = np.argsort(X.sum(axis=1))
-    elif strategy == 'block':      perm = np.arange(N)
+def make_workers(model,X,y,K_w,strategy='sorted',seed=0):
+    if not 1<=K_w<=len(y): raise ValueError('Worker count must be between 1 and N')
+    if strategy=='random': perm=np.random.default_rng(seed).permutation(len(y))
+    elif strategy=='sorted': perm=np.argsort(as_numpy(X[:,0]),kind='stable')
+    elif strategy=='sum_sorted': perm=np.argsort(as_numpy(X).sum(axis=1),kind='stable')
     else: raise ValueError(strategy)
-    return [Worker(model, X[idx], y[idx])
-            for idx in np.array_split(perm, K_w)]
+    return [Worker(model,take(X,idx),take(y,idx)) for idx in np.array_split(perm,K_w)]
+
+
+if __name__=='__main__':
+    from distributed_transport import main
+    main(default_backend='numpy')

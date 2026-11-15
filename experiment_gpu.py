@@ -1,321 +1,145 @@
+"""Submitted simulation design, with saved raw timings and explicit metric scopes.
+
+CUDA is used when available, otherwise float64 CPU. Example:
+  python experiment_gpu.py --scenario ex21 --dist N01 --reps 1000 --T 1 --out results
+Actual network communication is NOT benchmarked by this single-process runner.
 """
-experiment_gpu.py  –  GPU-accelerated experiments for CS-CQRNN / DCS-CQRNN / CSL
-==================================================================================
-Drop-in replacement for experiment.py, running on a single NVIDIA GPU.
-
-Key differences from the CPU version:
-  1. All tensor ops on GPU via PyTorch (loss+grad: ~20ms vs ~1000ms)
-  2. Sequential execution (single GPU, no multiprocessing)
-  3. CS-CQRNN fit computed once per (scenario, dist, rep), reused across strategies
-  4. Autograd replaces hand-coded gradients (less code, same correctness)
-
-Estimated wall time for the full paper experiment:
-  CPU (8 cores, NumPy):    ~58 days
-  GPU (RTX 4090, PyTorch): ~5-9 days
-
-Usage
------
-  python experiment_gpu.py                         # all scenarios, all dists
-  python experiment_gpu.py --scenario ex21 --dist N01
-  python experiment_gpu.py --scenario ex21 --strategy S1
-  python experiment_gpu.py --reps 1000 --N 200000
-"""
-
-import sys, time, argparse, csv, os
+import argparse
+from dataclasses import asdict
+import json
+from pathlib import Path
+import time
 import numpy as np
-import torch
-
-from model_gpu       import CSCQRNN, DEVICE, DTYPE, to_gpu, to_cpu
-from dgp             import GEN
-from distributed_gpu import Master, make_workers
-from baselines_gpu   import fit_cscqrnn, fit_csl
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Strategy mapping
-# ─────────────────────────────────────────────────────────────────────────────
-
-STRATEGIES = {
-    'S1': 'random',
-    'S2': 'sum_sorted',
-    'S3': 'sorted',
-}
-STRAT_NAME = {
-    'S1': 'Strategy 1 (random)',
-    'S2': 'Strategy 2 (sum-sorted)',
-    'S3': 'Strategy 3 (X₁-sorted)',
-}
+from tqdm.auto import tqdm
+from dgp import GEN
+from distributed import Master,make_workers
+from baselines import fit_cscqrnn,fit_csl
+from optimization import SolverConfig,synchronize
+from experiment_utils import (STRATEGIES,PILOTS,evaluate_quantiles,composite_mae,composite_rmse,
+    atomic_json,write_csv,start_run,summarize,record_metrics,record_convergence,result_status,add_solver_arguments,solver_from_args)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Metrics
-# ─────────────────────────────────────────────────────────────────────────────
-
-def composite_mae(Q_true, Y_pred):
-    """Q_true, Y_pred: (N, K) tensors on GPU."""
-    K = Q_true.shape[1]
-    return float(torch.mean(torch.stack(
-        [torch.mean(torch.abs(Q_true[:, k] - Y_pred[:, k]))
-         for k in range(K)])).item())
-
-def composite_rmse(Q_true, Y_pred):
-    K = Q_true.shape[1]
-    return float(torch.mean(torch.stack(
-        [torch.sqrt(torch.mean((Q_true[:, k] - Y_pred[:, k]) ** 2))
-         for k in range(K)])).item())
+def build_model(p,J,K,h,lam,backend='torch',taus=None,kernel='gaussian'):
+    if backend=='numpy':
+        from model import CSCQRNN
+        return CSCQRNN(p,J,K,h,lam,taus=taus,kernel=kernel)
+    from model_gpu import CSCQRNN
+    return CSCQRNN(p,J,K,h,lam,taus=taus,kernel=kernel)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Progress bar
-# ─────────────────────────────────────────────────────────────────────────────
-
-class ProgressBar:
-    def __init__(self, total: int, width: int = 45):
-        self.total, self.width = total, width
-        self.current = 0
-        self.t_start = time.time()
-
-    def update(self, n=1, suffix=""):
-        self.current = min(self.current + n, self.total)
-        frac    = self.current / max(self.total, 1)
-        filled  = int(self.width * frac)
-        bar     = "█" * filled + "░" * (self.width - filled)
-        elapsed = time.time() - self.t_start
-        eta_s   = (elapsed / frac - elapsed) if frac > 0 else 0
-        import shutil
-        cols = shutil.get_terminal_size((120, 24)).columns
-        line = (f"\r  [{bar}] {frac*100:5.1f}%"
-                f"  {self.current}/{self.total}"
-                f"  {_fmt(elapsed)} / {_fmt(eta_s)}"
-                f"  {suffix}")
-        print(line[:cols], end="", flush=True)
-        if self.current >= self.total:
-            print()
-
-def _fmt(s):
-    s = int(s)
-    if s < 60:   return f"{s}s"
-    if s < 3600: return f"{s//60}m{s%60:02d}s"
-    return f"{s//3600}h{(s%3600)//60:02d}m"
+def model_arrays(model,*arrays):
+    if model.backend=='numpy': return arrays
+    import torch
+    return tuple(torch.as_tensor(x,dtype=torch.float64,device=model.device) for x in arrays)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Generate data and move to GPU
-# ─────────────────────────────────────────────────────────────────────────────
-
-def gen_data_gpu(scenario, dist, N, K_q, seed):
-    """Generate data on CPU (NumPy RNG), transfer to GPU once."""
-    gen_fn, p = GEN[scenario]
-    taus = np.array([k / (K_q + 1) for k in range(1, K_q + 1)])
-    X_np, y_np, Q_np = gen_fn(N, taus, dist, np.random.default_rng(seed))
-    return to_gpu(X_np), to_gpu(y_np), to_gpu(Q_np), p
+def fit_and_evaluate(model,X,y,Xte,yte,Q,theta0,cfg):
+    synchronize(theta0); start=time.perf_counter()
+    theta,diag=fit_cscqrnn(model,X,y,theta0,config=cfg,return_info=True)
+    synchronize(theta); elapsed=time.perf_counter()-start
+    metrics=evaluate_quantiles(yte,model.quantile_predictions(Xte,theta),model.taus,Q)
+    return metrics,elapsed,diag
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Single replicate for one (scenario, dist)
-# ─────────────────────────────────────────────────────────────────────────────
-
-PILOTS = [0.01, 0.05, 0.10]
-COLS   = [int(p * 100) for p in PILOTS]
-
-
-def run_one_rep(scenario, dist, strategies, N, N_test, K_q, K_w,
-                J, h, lam, T, seed):
-    """
-    Run one replicate.  CS-CQRNN is fitted once (strategy-independent)
-    and reused across strategies.  Returns dict keyed by strategy.
-    """
-    gen_fn, p = GEN[scenario]
-    taus_np = np.array([k / (K_q + 1) for k in range(1, K_q + 1)])
-
-    # Generate data on CPU, transfer to GPU
-    X_tr, y_tr, _, _ = gen_data_gpu(scenario, dist, N,      K_q, seed)
-    X_te, _,   Q, _  = gen_data_gpu(scenario, dist, N_test, K_q, seed + 1_000_000)
-
-    model  = CSCQRNN(p, J, K_q, h, lam)
-    theta0 = model.init_theta(seed + 2_000_000)
-
-    # ── Centralized CS-CQRNN (once, shared across strategies) ──
-    torch.cuda.synchronize() if torch.cuda.is_available() else None
-    t0 = time.perf_counter()
-    th_full = fit_cscqrnn(model, X_tr, y_tr, theta0)
-    torch.cuda.synchronize() if torch.cuda.is_available() else None
-    t_full = time.perf_counter() - t0
-
-    Y_full = model.forward(X_te, th_full)
-    mae_cs  = composite_mae(Q, Y_full)
-    rmse_cs = composite_rmse(Q, Y_full)
-
-    results = {}
-    for strat_key in strategies:
-        strategy_code = STRATEGIES[strat_key]
-        workers = make_workers(model, X_tr, y_tr, K_w,
-                               strategy=strategy_code, seed=seed)
-
-        row = dict(mae_cs=mae_cs, rmse_cs=rmse_cs)
-
-        # ── DCS-CQRNN at each pilot ratio ──
-        for pr in PILOTS:
-            tag = int(pr * 100)
-            torch.cuda.synchronize() if torch.cuda.is_available() else None
-            t0 = time.perf_counter()
-            master = Master(model, pilot_ratio=pr, T=T, seed=seed)
-            master.fit(workers, X_tr, y_tr, theta0.detach().clone())
-            torch.cuda.synchronize() if torch.cuda.is_available() else None
-            t_dcs = time.perf_counter() - t0
-
-            Y_dcs = master.predict(X_te)
-            row[f'mae_dcs_{tag}']  = composite_mae(Q, Y_dcs)
-            row[f'rmse_dcs_{tag}'] = composite_rmse(Q, Y_dcs)
-            row[f'ract_{tag}']     = t_full / max(t_dcs, 1e-9)
-
-        # ── CSL ──
-        th_csl = fit_csl(model, workers, theta0.detach().clone())
-        Y_csl  = model.forward(X_te, th_csl)
-        row['mae_csl']  = composite_mae(Q, Y_csl)
-        row['rmse_csl'] = composite_rmse(Q, Y_csl)
-
-        results[strat_key] = row
-
-    return results
+def run_one_rep(scenario,dist,strategies,N,N_test,K_q,K_w,J,h,lam,T,seed,
+                config=None,backend='torch',hessian_diagnostics=False):
+    cfg=config or SolverConfig()
+    gen,p=GEN[scenario]; taus=np.arange(1,K_q+1)/(K_q+1)
+    X,y,_=gen(N,taus,dist,np.random.default_rng(seed))
+    Xt,yt,Q=gen(N_test,taus,dist,np.random.default_rng(seed+1_000_000))
+    model=build_model(p,J,K_q,h,lam,backend)
+    X,y,Xt,yt=model_arrays(model,X,y,Xt,yt)
+    theta0=model.init_theta(seed+2_000_000)
+    base={}; details={}
+    try:
+        metrics,t,info=fit_and_evaluate(model,X,y,Xt,yt,Q,theta0,cfg)
+        record_metrics(base,'cs',metrics); base['t_full']=t
+        record_convergence(base,'cs',info['converged']); details['centralized']=info
+    except (ValueError,RuntimeError,FloatingPointError,np.linalg.LinAlgError) as exc:
+        base['status_cs']='failed'; details['centralized']={'error':repr(exc)}
+    rows={}
+    for strategy in strategies:
+        row=dict(base); model_details={}
+        synchronize(theta0); start=time.perf_counter()
+        workers=make_workers(model,X,y,K_w,STRATEGIES[strategy],seed)
+        synchronize(theta0); row['partition_seconds']=time.perf_counter()-start
+        for ratio in PILOTS:
+            tag=int(100*ratio); label='dcs_'+str(tag)
+            try:
+                master=Master(model,ratio,T,seed,cfg).fit(workers,theta0=theta0)
+                diag=master.diagnostics_
+                metrics=evaluate_quantiles(yt,master.predict(Xt),model.taus,Q)
+                record_metrics(row,label,metrics)
+                row['t_'+label]=diag['total_seconds']
+                record_convergence(row,label,diag['pilot_optimization']['converged'] and all(d['converged'] for d in diag['round_optimization']))
+                row['active_bounds_'+label]=diag['round_optimization'][-1]['active_bounds']
+                for key in ('pilot_size','pilot_bytes','gradient_bytes','broadcast_bytes','total_payload_bytes',
+                            'pilot_sampling_seconds','pilot_fit_seconds','gradient_aggregation_seconds','surrogate_solve_seconds','gradient_rounds'):
+                    row[key+'_'+str(tag)]=diag[key]
+                if 't_full' in row: row['ract_'+str(tag)]=row['t_full']/diag['total_seconds']
+                model_details[label]=diag
+            except (ValueError,RuntimeError,FloatingPointError,np.linalg.LinAlgError) as exc:
+                row['status_'+label]='failed'; model_details[label]={'error':repr(exc)}
+        try:
+            synchronize(theta0); start=time.perf_counter()
+            theta,info=fit_csl(model,workers,theta0,config=cfg,return_info=True,hessian_diagnostics=hessian_diagnostics)
+            synchronize(theta); row['t_csl']=time.perf_counter()-start
+            record_metrics(row,'csl',evaluate_quantiles(yt,model.quantile_predictions(Xt,theta),model.taus,Q))
+            record_convergence(row,'csl',info['solve']['converged'] and info['local_initialization']['converged'])
+            row['active_bounds_csl']=info['solve']['active_bounds']
+            model_details['csl']=info
+        except (ValueError,RuntimeError,FloatingPointError,np.linalg.LinAlgError) as exc:
+            row['status_csl']='failed'; model_details['csl']={'error':repr(exc)}
+        row['status']=result_status(row)
+        rows[strategy]=row; details[strategy]=model_details
+    return {'rows':rows,'diagnostics':details}
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Multi-replicate runner
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _rep_keys():
-    keys = ['mae_cs', 'rmse_cs']
-    for c in COLS:
-        keys += [f'mae_dcs_{c}', f'rmse_dcs_{c}', f'ract_{c}']
-    keys += ['mae_csl', 'rmse_csl']
-    return keys
-
-REP_KEYS = _rep_keys()
-
-ALL_DIST  = ['N01', 't3', 'chi2_2']
-ALL_STRAT = ['S1', 'S2', 'S3']
-DNAME     = {'N01': 'N(0,1)', 't3': 't(3)', 'chi2_2': 'chi2(2)'}
-SNAME     = {
-    'ex21': 'Example 1 (p=1, non-monotone)',
-    'ex22': 'Example 2 (p=2, additive)',
-    'ex23': 'Example 3 (p=2, complex)',
-}
-
-
-def run_all(scenarios=None, dists=None, strategies=None,
-            n_reps=10, N=200_000, N_test=2_000,
-            K_q=9, K_w=10, J=10, h=0.1, lam=0.01, T=1,
-            out_dir='.'):
-    scenarios  = scenarios  or list(GEN.keys())
-    dists      = dists      or ALL_DIST
-    strategies = strategies or ALL_STRAT
-    os.makedirs(out_dir, exist_ok=True)
-
-    # Print GPU info
-    if torch.cuda.is_available():
-        print(f"  GPU: {torch.cuda.get_device_name(0)}")
-        print(f"  GPU memory: {torch.cuda.get_device_properties(0).total_memory/1e9:.1f} GB")
-    else:
-        print("  ⚠ No CUDA GPU detected — running on CPU (slow)")
-
-    total = len(scenarios) * len(dists) * n_reps
-    bar   = ProgressBar(total=total)
-
+def run_all(scenarios=None,dists=None,strategies=None,n_reps=1000,N=200_000,N_test=2000,
+            K_q=9,K_w=10,J=10,h=.1,lam=.01,T=1,out_dir='results',config=None,
+            backend='torch',seed=0,resume=False,hessian_diagnostics=False):
+    scenarios=scenarios or list(GEN); dists=dists or ['N01','t3','chi2_2']; strategies=strategies or list(STRATEGIES)
+    cfg=config or SolverConfig()
+    if min(n_reps,N_test)<1 or N<K_w or not 0<=seed<2**32-3_000_000-n_reps:
+        raise ValueError('Invalid sample sizes or seed')
+    settings=dict(scenarios=scenarios,dists=dists,strategies=strategies,n_reps=n_reps,N=N,N_test=N_test,K_q=K_q,K_w=K_w,J=J,h=h,lam=lam,T=T,seed=seed,backend=backend,solver=asdict(cfg),hessian_diagnostics=hessian_diagnostics)
+    out=start_run(out_dir,'experiment_gpu' if backend=='torch' else 'experiment',settings,resume)
+    all_rows=[]
     for sc in scenarios:
-        _, p = GEN[sc]
-        print(f"\n{'═'*70}")
-        print(f"  {SNAME[sc]} (p={p}) | N={N}  K_q={K_q}  K_w={K_w}  J={J}"
-              f"  h={h}  λ={lam}  T={T}  reps={n_reps}")
-        print(f"  Strategies: {', '.join(STRAT_NAME[s] for s in strategies)}")
-        print(f"{'═'*70}")
-
-        sc_raw_rows = []
-        # accum[strat_key] = {metric: [values]}
-        accum = {sk: {k: [] for k in REP_KEYS} for sk in strategies}
-
+        rows=[]
         for dist in dists:
-            for rep in range(n_reps):
-                bar.update(0, suffix=f"{sc} {DNAME[dist]} rep {rep+1}/{n_reps}")
-
-                results = run_one_rep(
-                    sc, dist, strategies, N, N_test, K_q, K_w,
-                    J, h, lam, T, seed=rep)
-
-                for sk in strategies:
-                    row = {'dist': dist, 'strategy': sk, 'rep': rep + 1,
-                           **results[sk]}
-                    sc_raw_rows.append(row)
-                    for k in REP_KEYS:
-                        accum[sk][k].append(results[sk][k])
-
-                bar.update(1, suffix=f"{sc} {DNAME[dist]} rep {rep+1}/{n_reps}")
-
-            # Print summary after all reps for this dist
-            for sk in strategies:
-                a = accum[sk]
-                print(f"\n  {DNAME[dist]} | {STRAT_NAME[sk]}")
-                print(f"    CS-CQRNN₉  MAE={np.mean(a['mae_cs']):.4f}  "
-                      f"RMSE={np.mean(a['rmse_cs']):.4f}")
-                for c in COLS:
-                    print(f"    DCS({c}%)    MAE={np.mean(a[f'mae_dcs_{c}']):.4f}  "
-                          f"RMSE={np.mean(a[f'rmse_dcs_{c}']):.4f}  "
-                          f"RACT={np.mean(a[f'ract_{c}']):.2f}")
-                print(f"    CSL         MAE={np.mean(a['mae_csl']):.4f}  "
-                      f"RMSE={np.mean(a['rmse_csl']):.4f}")
-
-        # Save CSV
-        _save_csv(sc_raw_rows, os.path.join(out_dir, f"{sc}.csv"))
+            for rep in tqdm(range(n_reps),desc=f'{sc} {dist}'):
+                path=out/'records'/('main_'+backend)/sc/f'{dist}_seed{seed+rep}.json'
+                if path.exists() and resume:
+                    record=json.loads(path.read_text())
+                else:
+                    record=run_one_rep(sc,dist,strategies,N,N_test,K_q,K_w,J,h,lam,T,seed+rep,cfg,backend,hessian_diagnostics)
+                    atomic_json(path,record)
+                for strategy,row in record['rows'].items():
+                    rows.append({'scenario':sc,'dist':dist,'strategy':strategy,'rep':rep+1,'seed':seed+rep,**row})
+            write_csv(out/(sc+'.csv'),rows)
+            write_csv(out/(sc+'_summary.csv'),summarize(rows))
+        all_rows.extend(rows)
+    failures=sum(r['status']=='partial_failure' for r in all_rows)
+    nonconverged=sum(r['status']=='not_converged' for r in all_rows)
+    print(f'Saved {len(all_rows)} rows; failed methods in {failures} rows, nonconvergence in {nonconverged} rows. Inspect raw diagnostics before interpreting results.')
+    return all_rows
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# CSV export
-# ─────────────────────────────────────────────────────────────────────────────
-
-def _csv_fieldnames():
-    fields = ['dist', 'strategy', 'rep', 'mae_cs', 'rmse_cs']
-    for c in COLS:
-        fields += [f'mae_dcs_{c}', f'rmse_dcs_{c}', f'ract_{c}']
-    fields += ['mae_csl', 'rmse_csl']
-    return fields
-
-
-def _save_csv(rows, path):
-    if not rows: return
-    with open(path, 'w', newline='') as f:
-        w = csv.DictWriter(f, fieldnames=_csv_fieldnames(), extrasaction='ignore')
-        w.writeheader()
-        for row in rows:
-            w.writerow({k: (round(v, 6) if isinstance(v, float) else v)
-                        for k, v in row.items()})
-    print(f"  Saved → {path}  ({len(rows)} rows)")
+def main(default_backend='torch'):
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--scenario',choices=list(GEN)); p.add_argument('--dist',choices=['N01','t3','chi2_2'])
+    p.add_argument('--strategy',choices=list(STRATEGIES)); p.add_argument('--reps',type=int,default=1000)
+    p.add_argument('--N',type=int,default=200000); p.add_argument('--N_test',type=int,default=2000)
+    p.add_argument('--K_q',type=int,default=9); p.add_argument('--K_w',type=int,default=10)
+    p.add_argument('--J',type=int,default=10); p.add_argument('--T',type=int,default=1)
+    p.add_argument('--h',type=float,default=.1); p.add_argument('--lam',type=float,default=.01)
+    p.add_argument('--seed',type=int,default=0); p.add_argument('--backend',choices=['numpy','torch'],default=default_backend)
+    p.add_argument('--out',default='results'); p.add_argument('--resume',action='store_true')
+    p.add_argument('--hessian-diagnostics',action='store_true'); add_solver_arguments(p)
+    a=p.parse_args()
+    run_all([a.scenario] if a.scenario else None,[a.dist] if a.dist else None,[a.strategy] if a.strategy else None,
+            a.reps,a.N,a.N_test,a.K_q,a.K_w,a.J,a.h,a.lam,a.T,a.out,solver_from_args(a),a.backend,a.seed,a.resume,a.hessian_diagnostics)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# CLI
-# ─────────────────────────────────────────────────────────────────────────────
-
-if __name__ == '__main__':
-    ap = argparse.ArgumentParser(
-        description='GPU-accelerated CS-CQRNN / DCS-CQRNN / CSL experiments')
-    ap.add_argument('--scenario', choices=['ex21', 'ex22', 'ex23'], default=None)
-    ap.add_argument('--dist',     choices=['N01', 't3', 'chi2_2'])
-    ap.add_argument('--strategy', choices=['S1', 'S2', 'S3'], default=None)
-    ap.add_argument('--reps',     type=int, default=50)
-    ap.add_argument('--N',        type=int, default=200_000)
-    ap.add_argument('--K_q',      type=int, default=9)
-    ap.add_argument('--K_w',      type=int, default=10)
-    ap.add_argument('--J',        type=int, default=10)
-    ap.add_argument('--T',        type=int, default=2)
-    ap.add_argument('--out',      default='.', help='Output dir for CSV')
-    args = ap.parse_args()
-
-    run_all(
-        scenarios  = [args.scenario]  if args.scenario  else None,
-        dists      = [args.dist]      if args.dist      else None,
-        strategies = [args.strategy]  if args.strategy   else None,
-        n_reps=args.reps, N=args.N, N_test=2_000,
-        K_q=args.K_q, K_w=args.K_w, J=args.J,
-        h=0.1, lam=0.01, T=args.T,
-        out_dir=args.out,
-    )
+if __name__=='__main__': main()

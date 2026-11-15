@@ -3,7 +3,7 @@ dgp.py  –  Data-generating processes for composite quantile regression
 ======================================================================
 Three simulation examples, each paired with three error distributions.
 
-    Example 1 (ex21) : Non-monotone univariate model  (p=1, homoscedastic)
+    Example 1 (ex21) : Non-monotone univariate model  (p=1, heteroscedastic)
     Example 2 (ex22) : Additive nonlinear model       (p=2)
     Example 3 (ex23) : Complex nonlinear model         (p=2)
 
@@ -43,25 +43,26 @@ def _draw(N: int, dist: str, rng: np.random.Generator) -> np.ndarray:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Example 1  –  Non-monotone univariate model  (p = 1, homoscedastic)
+# Example 1: submission equation (58), sigma(x)=(1+0.2*x)/5.
 # ─────────────────────────────────────────────────────────────────────────────
 
 def gen_ex21(N: int, taus: np.ndarray, dist: str,
              rng: np.random.Generator):
     """
-    Example 1 – non-monotone univariate, p=1 (homoscedastic).
+    Example 1: non-monotone univariate, p=1 (heteroscedastic).
 
-        Y = (1 - X + 2X²)·exp(-X²) + ε
+        Y = (1 - X + 2X²)·exp(-X²) + sigma(X)*ε
         X ~ U(-4, 4)
 
-    Q_{τ_k}(Y|X) = m(X) + Q_{τ_k}(ε)
+    Q_{τ_k}(Y|X) = m(X) + sigma(X)*Q_{τ_k}(ε)
     """
     x   = rng.uniform(-4.0, 4.0, N)
     m   = (1.0 - x + 2.0 * x ** 2) * np.exp(-x ** 2)
     eps = _draw(N, dist, rng)
-    y   = m + eps
+    sigma = (1.0 + 0.2*x)/5.0
+    y   = m + sigma*eps
     q_eps = _q_array(taus, dist)                    # (K,)
-    Q   = m[:, None] + q_eps[None, :]               # (N, K)
+    Q   = m[:, None] + sigma[:, None]*q_eps[None, :] # (N, K)
     return x[:, None], y, Q                         # X: (N, 1)
 
 
@@ -99,9 +100,9 @@ def gen_ex23(N: int, taus: np.ndarray, dist: str,
     """
     Example 3 – complex nonlinear, p=2.
 
-        Y = 40·exp{8[(X₁-0.5)²+(X₂-0.7)²]}
-              × exp{8[(X₁-0.2)²+(X₂-0.5)²]}
-              + exp{8[(X₁-0.7)²+(X₂-0.2)²]} + ε
+        Y = 40·exp{-8[(X₁-0.5)²+(X₂-0.7)²]}
+              × exp{-8[(X₁-0.2)²+(X₂-0.5)²]}
+              + exp{-8[(X₁-0.7)²+(X₂-0.2)²]} + ε
         X₁, X₂ ~ U(0, 1) i.i.d.
 
     Q_{τ_k}(Y|X) = m(X) + Q_{τ_k}(ε)
@@ -130,3 +131,4 @@ GEN = {
     'ex22': (gen_ex22, 2),   # Example 2: additive nonlinear,      p=2
     'ex23': (gen_ex23, 2),   # Example 3: complex nonlinear,       p=2
 }
+
